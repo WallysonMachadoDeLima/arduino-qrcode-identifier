@@ -3,8 +3,8 @@ from urllib.parse import urlparse, urlunparse
 
 import cv2
 
-camera_source = "http://192.168.2.6/video?type=mpjpeg"
-# camera_source = 0
+#camera_source = "http://10.160.212.183/video?type=mpjpeg"
+camera_source = 0
 # ==============================
 
 def _normalize_ip_webcam_url(url: str) -> str:
