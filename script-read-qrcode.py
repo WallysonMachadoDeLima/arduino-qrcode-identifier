@@ -14,27 +14,13 @@ import cv2
 from flask import Flask, Response, abort, jsonify, request
 
 # =========================================================
-# URLs públicas (strings para reuso)
+# URLs públicas (strings para reuso em memória)
 # =========================================================
-PUBLIC_TUNNEL_URL: str | None = None   # ex.: https://xxxx.trycloudflare.com
-PUBLIC_VIDEO_URL: str | None = None    # ex.: https://xxxx.trycloudflare.com/video.mjpg?token=...
+PUBLIC_TUNNEL_URL = None   # ex.: https://xxxx.trycloudflare.com
+PUBLIC_VIDEO_URL = None    # ex.: https://xxxx.trycloudflare.com/video.mjpg?token=...
 
-def get_public_video_url() -> str | None:
+def get_public_video_url():
     return PUBLIC_VIDEO_URL
-
-# =========================================================
-# Persistência do último QR lido
-# =========================================================
-SAVE_LAST_CODE_PATH: str | None = None  # definido via --save-last-code
-
-def _save_last_code(path: str, code: str, ts_iso: str):
-    """Salva (sobrescrevendo) um JSON simples com o último QR e timestamp."""
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump({"code": code, "timestamp": ts_iso}, f, ensure_ascii=False, indent=2)
-    except Exception:
-        # silencioso por escolha: manter apenas os dois logs combinados
-        pass
 
 # =========================
 # Helpers IP Webcam
@@ -52,7 +38,7 @@ def _normalize_ip_webcam_url(url: str) -> str:
     new = p._replace(netloc=netloc, path=path, query=query)
     return urlunparse(new)
 
-def _candidate_urls(url: str) -> list[str]:
+def _candidate_urls(url: str):
     p = urlparse(_normalize_ip_webcam_url(url))
     base = f"{p.scheme}://{p.netloc}"
     candidates = [urlunparse(p)]
@@ -129,51 +115,71 @@ class Camera:
         except Exception: pass
 
 # =========================
-# Leitor de QR (thread)
+# Leitor de QR (thread) — regiao-nome => {regiao, nome, codigo}
 # =========================
 class QRReader:
     def __init__(self, cam: Camera, min_log_interval=2.0):
         self.cam = cam
         self.detector = cv2.QRCodeDetector()
         self.min_log_interval = float(min_log_interval)
-        self.last_decode = None
+
+        self.last_raw = None            # string inteira do QR (ex.: "sul-paraiba")
+        self.last_regiao = None         # parte antes do "-"
+        self.last_nome = None           # parte depois do "-"
+        self.last_codigo = None         # ISO UTC da leitura (renomeado para 'codigo')
         self.last_pts = None
         self.last_time = 0.0
-        self.last_ts_iso = None  # novo: timestamp ISO do último QR
+
         self._stop = Event()
         self._lock = Lock()
         self._t = Thread(target=self._loop, daemon=True)
         self._t.start()
+
+    @staticmethod
+    def _parse_qr(text: str):
+        if not text:
+            return None, None
+        if "-" in text:
+            regiao, nome = text.split("-", 1)
+            return (regiao or "").strip() or None, (nome or "").strip() or None
+        return (text or "").strip() or None, None
 
     def _loop(self):
         while not self._stop.is_set():
             frame = self.cam.get_frame()
             if frame is None:
                 time.sleep(0.05); continue
+
             data, points, _ = self.detector.detectAndDecode(frame)
+
             with self._lock:
                 self.last_pts = points.reshape(-1, 2).astype(int) if points is not None and len(points) > 0 else None
                 now = time.time()
-                if data and (data != self.last_decode or (now - self.last_time) > self.min_log_interval):
-                    # timestamp em UTC (ISO 8601)
-                    ts_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
-                    self.last_decode = data
+                if data and (data != self.last_raw or (now - self.last_time) > self.min_log_interval):
+                    regiao, nome = self._parse_qr(data)
+                    ts_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")  # usamos como 'codigo'
+
+                    self.last_raw = data
+                    self.last_regiao = regiao
+                    self.last_nome = nome
+                    self.last_codigo = ts_iso
                     self.last_time = now
-                    self.last_ts_iso = ts_iso
-                    # log único de QR
-                    print(f"[QR LIDO] {data}", flush=True)
-                    # persistência opcional
-                    if SAVE_LAST_CODE_PATH:
-                        _save_last_code(SAVE_LAST_CODE_PATH, data, ts_iso)
+
+                    print(f"[QR LIDO] {data}", flush=True)  # único log de QR
+
             time.sleep(0.02)
 
     def get_overlay(self):
         with self._lock:
-            return self.last_decode, (None if self.last_pts is None else self.last_pts.copy())
+            return self.last_raw, (None if self.last_pts is None else self.last_pts.copy())
 
-    def get_last_info(self):
+    def get_last_obj(self):
         with self._lock:
-            return self.last_decode, self.last_ts_iso
+            return {
+                "regiao": self.last_regiao,
+                "nome": self.last_nome,
+                "codigo": self.last_codigo,
+            }
 
     def stop(self):
         self._stop.set()
@@ -197,13 +203,13 @@ def mjpeg_generator(cam: Camera, jpeg_quality=80):
             time.sleep(0.05); continue
         qr = app.config.get("QR_READER")
         if qr is not None:
-            data, pts = qr.get_overlay()
+            raw, pts = qr.get_overlay()
             if pts is not None and len(pts) > 0:
                 for i in range(len(pts)):
                     p1 = tuple(pts[i]); p2 = tuple(pts[(i + 1) % len(pts)])
                     cv2.line(frame, p1, p2, (0, 255, 0), 2)
-            if data:
-                shown = data[:60] + ("..." if len(data) > 60 else "")
+            if raw:
+                shown = raw[:60] + ("..." if len(raw) > 60 else "")
                 cv2.putText(frame, shown, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
         ok, jpg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
         if not ok:
@@ -230,12 +236,11 @@ def video_mjpg():
 
 @app.route("/last_code")
 def last_code():
-    """Retorna o último QR lido + timestamp ISO (UTC)."""
+    """Retorna {regiao, nome, codigo} do último QR lido (em memória)."""
     qr = app.config.get("QR_READER")
     if not qr:
-        return jsonify({"code": None, "timestamp": None})
-    code, ts_iso = qr.get_last_info()
-    return jsonify({"code": code, "timestamp": ts_iso})
+        return jsonify({"regiao": None, "nome": None, "codigo": None})
+    return jsonify(qr.get_last_obj())
 
 # =========================
 # Cloudflared Quick Tunnel (assíncrono e silencioso)
@@ -250,7 +255,6 @@ def start_quick_tunnel_async(port: int, token: str | None, protocol: str = "http
         raise RuntimeError("cloudflared não encontrado no PATH.")
 
     args = [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{port}", "--protocol", protocol, "--ha-connections", str(ha_connections)]
-
     creationflags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, creationflags=creationflags)
 
@@ -300,7 +304,7 @@ def _graceful_exit(camera: Camera):
 # Main
 # =========================
 def main():
-    parser = argparse.ArgumentParser(description="MJPEG da câmera (QR + Tunnel) com persistência do último QR.")
+    parser = argparse.ArgumentParser(description="MJPEG da câmera (QR 'regiao-nome' + Tunnel) com armazenamento em memória.")
     parser.add_argument("--source", default="0")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=5000)
@@ -313,12 +317,7 @@ def main():
     parser.add_argument("--cloudflared", default=None)
     parser.add_argument("--tunnel-protocol", default="http2", choices=["quic", "http2"])
     parser.add_argument("--tunnel-ha", type=int, default=4)
-    parser.add_argument("--save-last-code", default=None, help="Arquivo JSON para salvar o último QR lido + timestamp (sobrescreve)")
     args = parser.parse_args()
-
-    # configurar persistência do último QR
-    global SAVE_LAST_CODE_PATH
-    SAVE_LAST_CODE_PATH = args.save_last_code
 
     source = int(args.source) if args.source.isdigit() else args.source
     camera = Camera(source, fps=args.fps, width=args.width, height=args.height)
