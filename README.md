@@ -14,7 +14,7 @@
 
 ▶️ COMO EXECUTAR
 - Para usar a webcam local e expor a URL pública:
-  `python script-read-qrcode.py --source 0 --token MEU_TOKEN_SEGURO --tunnel`
+  `python script-read-qrcode.py --source 0 --token MEU_TOKEN_SEGURO --tunnel --port 5001`
 
 ⚙️ PARÂMETROS IMPORTANTES
 - --source 0   -> usa a webcam local. (Se for câmera IP, passe o host/IP.)
